@@ -578,6 +578,32 @@ def get_safetensors_files_in_index(hf_folder: str, index_file: str) -> list[str]
     return sorted(files)
 
 
+def _check_tensors_outside_their_shard(
+    files: list[str], hf_folder: str, index_file: str
+) -> None:
+    """Raise if a shard holds a copy of a tensor that the index assigns to
+    another shard and the two copies differ.
+
+    Loaders read every tensor in a shard, so the copy that is loaded last
+    would win, and that depends on file order rather than on the index.
+    """
+    with open(os.path.join(hf_folder, index_file)) as f:
+        weight_map: dict[str, str] = json.load(f)["weight_map"]
+    for st_file in files:
+        with safe_open(st_file, framework="pt") as f:
+            for name in f.keys():  # noqa: SIM118
+                owner = weight_map.get(name)
+                if owner is None or os.path.join(hf_folder, owner) == st_file:
+                    continue
+                with safe_open(os.path.join(hf_folder, owner), framework="pt") as g:
+                    if torch.equal(f.get_tensor(name), g.get_tensor(name)):
+                        continue
+                raise ValueError(
+                    f"{name} is in {st_file} with values that differ from the "
+                    f"copy in {owner}, the shard {index_file} assigns it to"
+                )
+
+
 # For models like Mistral-7B-v0.3, there are both sharded
 # safetensors files and a consolidated safetensors file.
 # Passing both of these to the weight loader functionality breaks.
@@ -596,6 +622,7 @@ def filter_duplicate_safetensors_files(
         raise FileNotFoundError(
             f"Weight files referenced in index but missing: {missing_files}"
         )
+    _check_tensors_outside_their_shard(weight_files_in_index, hf_folder, index_file)
     dropped = set(hf_weights_files) - set(weight_files_in_index)
     if any(os.path.basename(f) == SAFE_WEIGHTS_NAME for f in dropped):
         logger.warning_once(

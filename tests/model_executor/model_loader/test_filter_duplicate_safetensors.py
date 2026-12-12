@@ -81,8 +81,7 @@ def test_filter_duplicate_safetensors_files_all_exist():
         existing_files = []
         for i in range(1, 3):
             file_path = os.path.join(tmpdir, f"model-0000{i}-of-00002.safetensors")
-            with open(file_path, "wb") as f:
-                f.write(b"")
+            save_file({f"layer.{i - 1}.weight": torch.zeros(1)}, file_path)
             existing_files.append(file_path)
 
         index_file = os.path.join(tmpdir, "model.safetensors.index.json")
@@ -251,3 +250,39 @@ def test_finds_shards_listed_by_the_index(tmp_path, monkeypatch, shard_names, is
     assert use_safetensors == shard_names[0].endswith(".safetensors")
     assert len(fetched) == (use_safetensors and not is_local)
     assert (hash_checkpoint(str(tmp_path)) is not None) == use_safetensors
+
+
+@pytest.mark.parametrize("same_values", [False, True])
+def test_tensor_in_a_shard_the_index_does_not_assign(tmp_path, same_values):
+    """A shard may hold a stray copy of a tensor the index assigns to another
+    shard. Loaders read whole shards, so which copy wins depends on file order:
+    a copy with different values must fail the load, an identical one is
+    harmless."""
+    weight = torch.ones(2)
+    stray = weight.clone() if same_values else torch.zeros(2)
+    save_file({"w": weight}, tmp_path / "model-00001-of-00002.safetensors")
+    save_file(
+        {"v": torch.ones(1), "w": stray}, tmp_path / "model-00002-of-00002.safetensors"
+    )
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "w": "model-00001-of-00002.safetensors",
+                    "v": "model-00002-of-00002.safetensors",
+                }
+            }
+        )
+    )
+    source = DefaultModelLoader.Source(model_or_path=str(tmp_path), revision=None)
+    loader = DefaultModelLoader(LoadConfig())
+
+    if same_values:
+        assert all(
+            torch.equal(t, weight)
+            for n, t in loader._get_weights_iterator(source)
+            if n == "w"
+        )
+    else:
+        with pytest.raises(ValueError, match="model-00002-of-00002.safetensors"):
+            list(loader._get_weights_iterator(source))
