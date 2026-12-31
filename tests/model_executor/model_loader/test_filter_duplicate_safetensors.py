@@ -331,6 +331,43 @@ def test_default_loader_honors_index_with_explicit_patterns(
     }
 
 
+@pytest.mark.skip_global_cleanup
+@pytest.mark.parametrize(
+    "indexed, stray, differs",
+    [
+        (torch.tensor([1.0]), {"w": torch.tensor([0.0])}, True),
+        (torch.ones(2).half(), {"w": torch.ones(2).half().view(torch.bfloat16)}, True),
+        (torch.zeros(2), {"w": torch.zeros(1, 2)}, True),
+        (torch.tensor([1.0]), {"w": torch.tensor([1.0])}, False),
+        (torch.tensor([torch.nan]), {"w": torch.tensor([torch.nan])}, False),
+        (torch.tensor([1.0]), {"unindexed": torch.tensor([0.0])}, False),
+    ],
+    ids=["values", "dtype", "shape", "identical", "identical_nan", "unindexed"],
+)
+def test_warns_when_a_stray_copy_differs(
+    tmp_path, caplog_vllm, indexed, stray, differs: bool
+) -> None:
+    # The indexed copy is loaded either way. Only a stray copy with different
+    # contents is worth a warning, and it must name the tensor and both shards.
+    owner = tmp_path / "model-00001-of-00002.safetensors"
+    other = tmp_path / "model-00002-of-00002.safetensors"
+    save_file({"w": indexed}, owner)
+    save_file({"v": torch.ones(1), **stray}, other)
+    _write_index(tmp_path, {"w": owner.name, "v": other.name})
+
+    loader = DefaultModelLoader(LoadConfig(use_tqdm_on_load=False))
+    source = DefaultModelLoader.Source(model_or_path=str(tmp_path), revision=None)
+    weights = dict(loader._get_weights_iterator(source))
+
+    assert sorted(weights) == ["v", "w"]
+    assert weights["w"].dtype == indexed.dtype
+    torch.testing.assert_close(weights["w"], indexed, equal_nan=True)
+    warnings = [r.getMessage() for r in caplog_vllm.records if "differs from" in r.msg]
+    assert len(warnings) == differs
+    if differs:
+        assert warnings[0].startswith(f"w in {other} differs from the copy in {owner}.")
+
+
 if __name__ == "__main__":
     test_filter_duplicate_safetensors_files_missing_weight()
     test_filter_duplicate_safetensors_files_all_exist()

@@ -15,6 +15,7 @@ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from vllm.config import ModelConfig, get_current_vllm_config_or_none
 from vllm.config.load import LoadConfig
+from vllm.distributed.parallel_state import is_local_first_rank
 from vllm.logger import init_logger
 from vllm.model_executor.layers.linear import StackedColumnParallelLinear
 from vllm.model_executor.layers.quantization.kv_cache import BaseKVCacheMethod
@@ -44,6 +45,7 @@ from vllm.model_executor.model_loader.weight_utils import (
     record_checkpoint_files,
     resolve_mm_encoder_only_lm_prefixes,
     safetensors_weights_iterator,
+    warn_on_differing_tensor_copies,
 )
 from vllm.tracing import instrument
 from vllm.transformers_utils.repo_utils import list_filtered_repo_files
@@ -321,6 +323,8 @@ class DefaultModelLoader(BaseModelLoader):
             if use_safetensors
             else None
         )
+        if indexed_weights_by_file is not None and is_local_first_rank():
+            warn_on_differing_tensor_copies(hf_weights_files, indexed_weights_by_file)
         if (
             self._encoder_only_lm_prefixes is not None
             and use_safetensors

@@ -658,6 +658,48 @@ def get_safetensors_index_weights_by_file(
     return None
 
 
+def warn_on_differing_tensor_copies(
+    hf_weights_files: list[str], weights_by_file: Mapping[str, set[str]]
+) -> None:
+    """Warn if a shard stores a copy of a tensor that the index assigns to
+    another shard and the two copies differ.
+
+    Stops at the first such copy, so tensor data is read only as needed.
+    """
+    owners = {name: path for path, names in weights_by_file.items() for name in names}
+    for st_file in map(os.path.normpath, hf_weights_files):
+        if st_file not in weights_by_file:
+            continue
+        with safe_open(st_file, framework="pt") as f:
+            for name in sorted(set(f.keys()) - weights_by_file[st_file]):
+                owner = owners.get(name)
+                if owner is None or not os.path.isfile(owner):
+                    continue
+                with safe_open(owner, framework="pt") as g:
+                    if _is_same_stored_tensor(f, g, name):
+                        continue
+                logger.warning(
+                    "%s in %s differs from the copy in %s. The checkpoint index "
+                    "assigns it to the latter, so that copy is loaded. Other "
+                    "tensors may also have differing copies.",
+                    name,
+                    st_file,
+                    owner,
+                )
+                return
+
+
+def _is_same_stored_tensor(f, g, name: str) -> bool:
+    a, b = f.get_slice(name), g.get_slice(name)
+    if a.get_dtype() != b.get_dtype() or a.get_shape() != b.get_shape():
+        return False
+    # Compare bytes, so that NaNs in identical copies compare equal.
+    return torch.equal(
+        f.get_tensor(name).reshape(-1).view(torch.uint8),
+        g.get_tensor(name).reshape(-1).view(torch.uint8),
+    )
+
+
 def filter_files_not_needed_for_inference(hf_weights_files: list[str]) -> list[str]:
     """Exclude files that are not needed for inference.
 
